@@ -16,6 +16,8 @@ name: 云端自动打补丁并发布
 #   3. 显式 permissions: contents: write
 #   4. 用 REST API + curl 从工作目录直接上传，成品不必复制到 GITHUB_WORKSPACE
 #   5. 上游脚本末尾的 choice 退出等待用字节级替换处理，CI 不会卡住
+#   6. 同 tag 重复触发时复用 Release 并覆盖附件；WIM+ESD 全部发布成功后，
+#      自动删除同月旧成品 Release，每月只保留一个最新版本（母盘与历史月份不动）
 
 on:
   workflow_dispatch:
@@ -243,11 +245,30 @@ jobs:
             "构建日期: $(Get-Date -Format 'yyyy-MM-dd')"
           )
           $notes = $notesLines -join "`n"
-          $payload = @{ tag_name = $tag; name = $tag; body = $notes; draft = $false; prerelease = $false } | ConvertTo-Json
-          $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
-          $rel = Invoke-RestMethod -Uri "$api/releases" -Headers $h -Method Post -Body $bytes -ContentType 'application/json; charset=utf-8' -UseBasicParsing
+          # 同月重复触发（定时 + 手动）时 tag 会相同：复用已有 Release 并清掉旧附件，
+          # 避免 POST /releases 返回 422 Already exists，也避免残留上次半截发布的附件。
+          $rel = $null
+          try {
+            $existing = Invoke-RestMethod -Uri "$api/releases/tags/$tag" -Headers $h -UseBasicParsing
+            if ($existing -and $existing.id) { $rel = $existing }
+          } catch {
+            Write-Host "Release $tag 尚不存在，将新建"
+          }
+          if ($rel) {
+            Write-Host "Release $tag 已存在 (id=$($rel.id))，复用并清理旧附件"
+            foreach ($a in @($rel.assets)) {
+              Invoke-RestMethod -Uri "$api/releases/assets/$($a.id)" -Headers $h -Method Delete -UseBasicParsing | Out-Null
+            }
+            $payload = @{ name = $tag; body = $notes; draft = $false; prerelease = $false } | ConvertTo-Json
+            $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
+            $rel = Invoke-RestMethod -Uri "$api/releases/$($rel.id)" -Headers $h -Method Patch -Body $bytes -ContentType 'application/json; charset=utf-8' -UseBasicParsing
+          } else {
+            $payload = @{ tag_name = $tag; name = $tag; body = $notes; draft = $false; prerelease = $false } | ConvertTo-Json
+            $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
+            $rel = Invoke-RestMethod -Uri "$api/releases" -Headers $h -Method Post -Body $bytes -ContentType 'application/json; charset=utf-8' -UseBasicParsing
+            Write-Host "已创建 Release id=$($rel.id)"
+          }
           "RELEASE_ID=$($rel.id)" >> $env:GITHUB_ENV
-          Write-Host "已创建 Release id=$($rel.id)"
 
           $files = @(Get-ChildItem -LiteralPath $env:WORK_ROOT -Filter $env:WIM_GLOB -File | Sort-Object Name) + @(Get-Item -LiteralPath (Join-Path $env:WORK_ROOT $env:WIM_SUMS))
           foreach ($f in $files) {
@@ -353,3 +374,41 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "上传失败: $($f.Name)" }
           }
           Write-Host "两个版本均已发布: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$tag"
+
+      - name: 只保留当月最新成品 Release
+        shell: pwsh
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $h      = @{ Authorization = "Bearer ${{ github.token }}"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28'; 'User-Agent' = 'WinISO-973-patcher' }
+          $api    = "${{ github.api_url }}/repos/${{ github.repository }}"
+          $prefix = "${{ env.PROFILE }}-"
+          $source = "${{ env.SOURCE_TAG }}"
+          $keep   = "${{ env.RELEASE_TAG }}"
+          $mCur   = [regex]::Match("${{ env.BUILD_VERSION }}", '(\d{4})[.\-]?(\d{2})')
+          if (-not $mCur.Success) {
+            Write-Warning '版本号中无法解析年月，跳过同月清理'
+            exit 0
+          }
+          $month = $mCur.Groups[1].Value + $mCur.Groups[2].Value
+          Write-Host "本月标识: $month；保留: $keep"
+
+          $all = @()
+          for ($page = 1; $page -le 5; $page++) {
+            $batch = @(Invoke-RestMethod -Uri "$api/releases?per_page=100&page=$page" -Headers $h -UseBasicParsing)
+            $all += $batch
+            if ($batch.Count -lt 100) { break }
+          }
+          $removed = 0
+          foreach ($r in $all) {
+            $t = [string]$r.tag_name
+            # 母盘素材库与本次刚发布的 Release 永远不动
+            if ($t -eq $source -or $t -eq $keep) { continue }
+            if (-not $t.StartsWith($prefix)) { continue }
+            $m = [regex]::Match($t, '(\d{4})[.\-]?(\d{2})')
+            if (-not $m.Success) { continue }
+            if (($m.Groups[1].Value + $m.Groups[2].Value) -ne $month) { continue }
+            Write-Host "删除同月旧成品 Release: $t (id=$($r.id))"
+            Invoke-RestMethod -Uri "$api/releases/$($r.id)" -Headers $h -Method Delete -UseBasicParsing | Out-Null
+            $removed++
+          }
+          Write-Host "清理完成：删除 $removed 个同月旧版，本月仅保留 ${{ github.server_url }}/${{ github.repository }}/releases/tag/$keep"
