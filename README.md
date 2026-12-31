@@ -38,6 +38,7 @@ WIM 版先发布，随后把同一份 `install.wim` 转成 `install.esd` 并重�
 - **流程**：下载母盘 3 个分卷 → 克隆 `adavak/Win_ISO_Patching_Scripts` → 复制 `config/W10UI.ini` 并临时设 `wim2esd=0` → `Start.cmd` 集成 → 7z 解出 ISO 内容目录 → WIM 分卷 + SHA256 + 上传 → WIM 转 ESD → oscdimg 重建 ISO → ESD 分卷 + SHA256 + 上传
 - **配置**：仓库里的 `config/W10UI.ini` 严格照抄上游，仅三项定制：`nosuggtip=1`、`norestorage=1`、`nogamebar=1`；`AutoStart=1` 来自上游。`wim2esd=0` 只在本次运行时临时设置，**不改仓库配置文件**；ESD 版不靠改配置重跑集成，而是直接转换 WIM 结果
 - **容错**：即使 ESD 转换或重建失败，WIM 版此时已经发布，客户不受影响
+- **版本保留**：同一月份只保留一个最新成品 Release；WIM 与 ESD 全部上传成功后会自动删除同月的旧成品 Release，母盘素材库与历史月份不受影响。同月重复触发（定时 + 手动）会复用同一 Release 并覆盖附件，不会报 tag 冲突
 - **CI 适配**：上游脚本末尾有 `choice` 等待按键退出，无人值守会卡死；工作流在启动时用字节级替换处理这两处，不改集成逻辑
 - **要求**：仓库 Actions 权限为 `Read and write`；`windows-2022` 实测有 D: 147 GB，磁盘充足
 
