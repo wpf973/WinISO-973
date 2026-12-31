@@ -399,12 +399,21 @@ jobs:
 
           $all = @()
           for ($page = 1; $page -le 5; $page++) {
-            $batch = @(Invoke-RestMethod -Uri "$api/releases?per_page=100&page=$page" -Headers $h -UseBasicParsing)
+            $raw = Invoke-RestMethod -Uri "$api/releases?per_page=100&page=$page" -Headers $h -UseBasicParsing
+            # Invoke-RestMethod 对顶层 JSON 数组可能返回嵌套数组，必须展开一层，
+            # 否则 $r 会是数组，$r.tag_name / $r.id 被拼成一行导致误删多个 Release。
+            $batch = @()
+            foreach ($item in @($raw)) {
+              if ($item -is [array]) { $batch += @($item) } else { $batch += $item }
+            }
             $all += $batch
             if ($batch.Count -lt 100) { break }
           }
           $removed = 0
           foreach ($r in $all) {
+            if ($r -is [array] -or $r.id -notmatch '^\d+$') {
+              throw 'Release 列表解析异常，中止清理以避免误删'
+            }
             $t = [string]$r.tag_name
             # 母盘素材库与本次刚发布的 Release 永远不动
             if ($t -eq $source -or $t -eq $keep) { continue }
