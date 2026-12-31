@@ -16,14 +16,15 @@ name: 云端自动打补丁并发布
 #   3. 显式 permissions: contents: write
 #   4. 用 REST API + curl 从工作目录直接上传，成品不必复制到 GITHUB_WORKSPACE
 #   5. 上游脚本末尾的 choice 退出等待用字节级替换处理，CI 不会卡住
-#   6. 同 tag 重复触发时复用 Release 并覆盖附件；WIM+ESD 全部发布成功后，
+#   6. 版本号默认按北京时间 (UTC+8) 生成 yyyymmdd，避免 runner UTC 跨月偏差
+#   7. 同 tag 重复触发时复用 Release 并覆盖附件；WIM+ESD 全部发布成功后，
 #      自动删除同月旧成品 Release，每月只保留一个最新版本（母盘与历史月份不动）
 
 on:
   workflow_dispatch:
     inputs:
       build_version:
-        description: '成品版本标记（留空用年月，如 2026.11）'
+        description: '成品版本标记（留空用北京时间 yyyymmdd，如 20270101）'
         required: false
         default: ''
       source_tag:
@@ -65,10 +66,14 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ github.event.inputs.build_version }}"
-          if ([string]::IsNullOrWhiteSpace($v)) { $v = Get-Date -Format 'yyyy.MM' }
+          if ([string]::IsNullOrWhiteSpace($v)) {
+            # GitHub runner 使用 UTC；统一按北京时间 (UTC+8) 生成 yyyymmdd，避免跨月命名偏差
+            $v = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyyMMdd')
+          }
           "BUILD_VERSION=$v" >> $env:GITHUB_ENV
           "RELEASE_TAG=${{ env.PROFILE }}-$v" >> $env:GITHUB_ENV
-          Write-Host "Release tag: ${{ env.PROFILE }}-$v"
+          $bj = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd HH:mm:ss')
+          Write-Host "北京时间: $bj | Release tag: ${{ env.PROFILE }}-$v"
 
       - name: 选择空间最大的盘
         shell: pwsh
@@ -384,7 +389,7 @@ jobs:
           $prefix = "${{ env.PROFILE }}-"
           $source = "${{ env.SOURCE_TAG }}"
           $keep   = "${{ env.RELEASE_TAG }}"
-          $mCur   = [regex]::Match("${{ env.BUILD_VERSION }}", '(\d{4})[.\-]?(\d{2})')
+          $mCur   = [regex]::Match("${{ env.BUILD_VERSION }}", '^(\d{4})[.\-]?(\d{2})')
           if (-not $mCur.Success) {
             Write-Warning '版本号中无法解析年月，跳过同月清理'
             exit 0
@@ -404,7 +409,8 @@ jobs:
             # 母盘素材库与本次刚发布的 Release 永远不动
             if ($t -eq $source -or $t -eq $keep) { continue }
             if (-not $t.StartsWith($prefix)) { continue }
-            $m = [regex]::Match($t, '(\d{4})[.\-]?(\d{2})')
+            $tail = $t.Substring($prefix.Length)
+            $m = [regex]::Match($tail, '^(\d{4})[.\-]?(\d{2})')
             if (-not $m.Success) { continue }
             if (($m.Groups[1].Value + $m.Groups[2].Value) -ne $month) { continue }
             Write-Host "删除同月旧成品 Release: $t (id=$($r.id))"
